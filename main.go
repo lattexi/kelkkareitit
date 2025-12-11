@@ -487,9 +487,7 @@ func rateLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// Yksinkertainen IP-otto RemoteAddr:sta
 func clientIP(r *http.Request) string {
-	// jos joskus haluat tukea reverse proxyä, voit lisätä tähän X-Forwarded-For tarkistuksen
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
