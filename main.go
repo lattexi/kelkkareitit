@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // ---------- GPX-mallit ----------
@@ -306,7 +310,12 @@ func listRoutes(w http.ResponseWriter) {
 	}
 }
 
+const maxUploadSize = 5 * 1024 * 1024
+
 func uploadRoute(w http.ResponseWriter, r *http.Request) {
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
+
 	if err := r.ParseMultipartForm(20 << 20); err != nil {
 		http.Error(w, "invalid form: "+err.Error(), http.StatusBadRequest)
 		return
@@ -325,7 +334,20 @@ func uploadRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	data, err := io.ReadAll(file)
+	buf := make([]byte, 512)
+	n, err := file.Read(buf)
+	if err != nil && err != io.EOF {
+		http.Error(w, "failed to read file: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	contentType := http.DetectContentType(buf[:n])
+	if !strings.Contains(contentType, "text") && !strings.Contains(contentType, "xml") {
+		http.Error(w, "invalid file type", http.StatusBadRequest)
+		return
+	}
+
+	data, err := io.ReadAll(io.MultiReader(bytes.NewReader(buf[:n]), file))
 	if err != nil {
 		http.Error(w, "failed to read file: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -403,6 +425,7 @@ func Chain(h http.Handler, middlewares ...Middleware) http.Handler {
 	return h
 }
 
+// ---------- Middlewares ----------
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -416,6 +439,62 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// rate limiting middleware
+var (
+	rlMu       sync.Mutex
+	rlVisitors = make(map[string]*rateInfo)
+)
+
+type rateInfo struct {
+	windowStart time.Time
+	count       int
+}
+
+const (
+	rateLimit  = 60          // max 60 per ip
+	rateWindow = time.Minute // per minuutti
+)
+
+func rateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip := clientIP(r)
+
+		rlMu.Lock()
+		now := time.Now()
+		info, ok := rlVisitors[ip]
+		if !ok || now.Sub(info.windowStart) > rateWindow {
+			info = &rateInfo{
+				windowStart: now,
+				count:       0,
+			}
+			rlVisitors[ip] = info
+		}
+
+		if info.count >= rateLimit {
+			rlMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"too many requests"}`))
+			return
+		}
+
+		info.count++
+		rlMu.Unlock()
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Yksinkertainen IP-otto RemoteAddr:sta
+func clientIP(r *http.Request) string {
+	// jos joskus haluat tukea reverse proxyä, voit lisätä tähän X-Forwarded-For tarkistuksen
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // ---------- main ----------
@@ -442,6 +521,7 @@ func main() {
 			}
 		}),
 		corsMiddleware,
+		rateLimitMiddleware,
 	))
 
 	// /routes/{name}
@@ -458,6 +538,7 @@ func main() {
 			}
 		}),
 		corsMiddleware,
+		rateLimitMiddleware,
 	))
 
 	log.Printf("Listening on :%s\n", port)
