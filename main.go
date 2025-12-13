@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -422,6 +423,8 @@ func Chain(h http.Handler, middlewares ...Middleware) http.Handler {
 	for _, m := range middlewares {
 		h = m(h)
 	}
+	h = rateLimitMiddleware(h)
+	h = recoveryMiddleware(h)
 	return h
 }
 
@@ -457,6 +460,14 @@ const (
 	rateWindow = time.Minute // per minuutti
 )
 
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
 func rateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ip := clientIP(r)
@@ -487,12 +498,17 @@ func rateLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+func recoveryMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("panic recovered: %v\n%s", rec, debug.Stack())
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+			}
+		}()
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 // ---------- main ----------
@@ -519,7 +535,6 @@ func main() {
 			}
 		}),
 		corsMiddleware,
-		rateLimitMiddleware,
 	))
 
 	// /routes/{name}
@@ -536,7 +551,6 @@ func main() {
 			}
 		}),
 		corsMiddleware,
-		rateLimitMiddleware,
 	))
 
 	log.Printf("Listening on :%s\n", port)
