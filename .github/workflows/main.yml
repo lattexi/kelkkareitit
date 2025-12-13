@@ -1,1 +1,63 @@
+name: Build and deploy kelkkareitit
 
+on:
+  push:
+    branches:
+      - main
+      - master # poista jos et käytä masteria
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.3"
+
+      - name: Build Linux binary
+        env:
+          GOOS: linux
+          GOARCH: amd64
+        run: go build -o kelkkareitit ./...
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kelkkareitit-binary
+          path: kelkkareitit
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kelkkareitit-binary
+
+      - name: Copy binary to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          source: kelkkareitit
+          target: /home/ukkohalla/ukkis-safari/kelkkareitit
+
+      - name: Restart systemd service
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          script: |
+            cd /home/ukkohalla/ukkis-safari/kelkkareitit
+            chmod +x kelkkareitit
+            sudo systemctl restart kelkkareitit
+            sudo systemctl status kelkkareitit --no-pager --full
